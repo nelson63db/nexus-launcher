@@ -298,3 +298,163 @@ class StartDoesNotTouchOtherWindowsTests(unittest.TestCase):
             self.assertEqual(len(self.tmux('list-panes', '-t', self.active, '-F', '#{pane_id}').split()), 2)
         finally:
             self.tmux('kill-pane', '-t', self.tmux('list-panes', '-t', self.active, '-F', '#{pane_id}').split()[-1])
+
+
+class ColorAndSecretsTests(unittest.TestCase):
+    def test_color_option_in_the_contract(self):
+        self.assertEqual(b.clean('capture', {'pane': '%1', 'color': '1'}), {'pane': '%1', 'lines': 120, 'color': 1})
+        self.assertEqual(b.clean('capture', {'pane': '%1'}), {'pane': '%1', 'lines': 120})      # sin color, args intactos
+        self.assertEqual(b.clean('capture', {'pane': '%1', 'color': '0'}), {'pane': '%1', 'lines': 120})
+        self.assertEqual(b.clean('git-diff', {'window': '@1', 'color': 1})['color'], 1)
+
+    def test_model_verb_contract(self):
+        self.assertEqual(b.clean('model', {'pane': '%1', 'model': 'opus', 'effort': 'high'}),
+                         {'pane': '%1', 'model': 'opus', 'effort': 'high'})
+        self.assertEqual(b.clean('model', {'pane': '%1'}), {'pane': '%1'})
+        for args in ({'pane': '%1', 'model': 'opus; ls'}, {'pane': '%1', 'model': '../x'}, {'pane': '%1', 'effort': 'extreme'},
+                     {'pane': '%1', 'effort': 'HIGH'}, {'pane': '%1', 'text': 'x'}):
+            with self.assertRaises(b.VerbError, msg=args):
+                b.clean('model', args)
+
+    def test_server_contract_matches_for_model_and_effort(self):
+        path = Path.home() / 'PycharmProjects' / 'SWDprod' / 'remote' / 'verbs.py'
+        if not path.exists():
+            self.skipTest('SWDprod no está en esta máquina')
+        ns = {}
+        exec(compile(path.read_text(), str(path), 'exec'), ns)  # noqa: S102
+        self.assertEqual(ns['EFFORTS'], b.EFFORTS)
+        self.assertEqual(ns['VERBS'], b.VERBS)
+
+    def test_secrets_are_still_hidden_in_colored_text(self):
+        self.assertNotIn('sk-proj-abcdefghijklmnopqrstuvwxyz123', b.safe_text('\x1b[31mkey: sk-proj-abcdefghijklmnopqrstuvwxyz123\x1b[0m'))
+
+    def test_a_secret_split_by_color_codes_is_not_leaked(self):
+        split = 'token: sk-proj-abcdefghij\x1b[31mklmnopqrstuvwxyz123\x1b[0m'
+        out = b.safe_text(split)
+        self.assertNotIn('klmnopqrstuvwxyz123', out)
+        self.assertNotIn('abcdefghij', out)
+        self.assertNotIn('\x1b', out)                                          # se manda sin colores: mejor feo que filtrado
+
+    def test_normal_colored_text_keeps_its_colors(self):
+        text = '\x1b[32mok\x1b[0m servidor en http://127.0.0.1:8006/\n'
+        self.assertEqual(b.safe_text(text), text)
+
+
+@unittest.skipUnless(subprocess.run(['which', 'tmux', 'cc', 'git'], capture_output=True).returncode == 0, 'sin tmux/cc/git')
+class ColorAndModelLiveTests(unittest.TestCase):
+    """Contra un tmux propio. Los «agentes» son ecos compilados llamados `claude` y `codex`."""
+    SOCK = f'swdbridge-model-{os.getpid()}'
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        t = Path(cls.tmp.name)
+        (t / 'agent.c').write_text('#include <unistd.h>\nint main(void){char b[4096];ssize_t n;'
+                                   'while((n=read(0,b,sizeof b))>0)write(1,b,n);return 0;}\n')
+        for name in ('claude', 'codex'):
+            if subprocess.run(['cc', '-o', str(t / name), str(t / 'agent.c')], capture_output=True).returncode != 0:
+                raise unittest.SkipTest('sin compilador de C')
+        repo = t / 'repo'
+        repo.mkdir()
+        run = lambda *a: subprocess.run(['git', *a], cwd=repo, check=True, capture_output=True)   # noqa: E731
+        run('init', '-q'); run('config', 'user.email', 'a@b.c'); run('config', 'user.name', 'T')
+        (repo / 'f.txt').write_text('uno\n'); run('add', '.'); run('commit', '-qm', 'primero')
+        (repo / 'f.txt').write_text('uno\ndos\n')
+        (t / 'registry.json').write_text(json.dumps({'ports': {}, 'profiles': {}}))
+        cls.env = {**os.environ, 'SWD_BRIDGE_TMUX_SOCKET': cls.SOCK, 'SWD_REGISTRY': str(t / 'registry.json'),
+                   'SWD_BRIDGE_DIR': str(t), 'SWD_BRIDGE_PROJECTS': str(t / 'none.json')}
+        tm = ['tmux', '-L', cls.SOCK, '-f', '/dev/null']
+        cls.wid = subprocess.run([*tm, 'new-session', '-d', '-P', '-F', '#{window_id}', '-s', 't', '-n', 'proj', '-x', '160',
+                                  '-y', '40', '-c', str(repo), f'exec {t / "claude"}'], check=True, capture_output=True,
+                                 text=True, env=cls.env).stdout.strip()
+        subprocess.run([*tm, 'set-window-option', '-t', cls.wid, 'automatic-rename', 'off'], check=True)
+        cls.codex_wid = subprocess.run([*tm, 'new-window', '-d', '-P', '-F', '#{window_id}', '-n', 'cx', '-c', str(repo),
+                                        f'exec {t / "codex"}'], check=True, capture_output=True, text=True).stdout.strip()
+        subprocess.run([*tm, 'set-window-option', '-t', cls.codex_wid, 'automatic-rename', 'off'], check=True)
+        # una línea con color escrita en el panel del «agente» para probar la captura con -e
+        cls.pane = subprocess.run([*tm, 'list-panes', '-t', cls.wid, '-F', '#{pane_id}'], capture_output=True, text=True).stdout.split()[0]
+        cls.codex_pane = subprocess.run([*tm, 'list-panes', '-t', cls.codex_wid, '-F', '#{pane_id}'], capture_output=True, text=True).stdout.split()[0]
+        subprocess.run([*tm, 'send-keys', '-t', cls.pane, '-l', '\x1b[32mverde\x1b[0m normal'], check=True)
+        subprocess.run([*tm, 'send-keys', '-t', cls.pane, 'Enter'], check=True)
+        time.sleep(0.8)
+
+    @classmethod
+    def tearDownClass(cls):
+        subprocess.run(['tmux', '-L', cls.SOCK, 'kill-server'], capture_output=True)
+        cls.tmp.cleanup()
+
+    def bridge(self, *args):
+        return subprocess.run([sys.executable, str(HERE / 'swd_bridge.py'), *args], env=self.env, capture_output=True,
+                              text=True, timeout=60)
+
+    def screen(self, pane):
+        return subprocess.run(['tmux', '-L', self.SOCK, 'capture-pane', '-p', '-J', '-t', pane, '-S', '-40'],
+                              capture_output=True, text=True).stdout
+
+    def test_1_capture_with_color_carries_the_escape_sequences_and_without_it_does_not(self):
+        colored = self.bridge('--exec', 'capture', f'pane={self.pane}', 'color=1').stdout
+        plain = self.bridge('--exec', 'capture', f'pane={self.pane}').stdout
+        self.assertIn('\x1b[', colored)
+        self.assertNotIn('\x1b', plain)
+        self.assertIn('normal', plain)
+
+    def test_2_git_color_option(self):
+        w = next(w for w in json.loads(self.bridge('--snapshot').stdout)['windows'] if w['id'] == self.wid)
+        colored = self.bridge('--exec', 'git-diff', f'window={w["id"]}', 'mode=full', 'color=1').stdout
+        plain = self.bridge('--exec', 'git-diff', f'window={w["id"]}', 'mode=full').stdout
+        self.assertIn('\x1b[3', colored)                                  # + en verde, @@ en cian…
+        self.assertNotIn('\x1b', plain)
+        self.assertIn('+dos', plain)
+        status = self.bridge('--exec', 'git-status', f'window={w["id"]}', 'color=1').stdout
+        self.assertIn('\x1b[', status)
+        self.assertIn('primero', status)
+
+    def test_3_snapshot_publishes_the_models_and_claude_presets(self):
+        s = json.loads(self.bridge('--snapshot').stdout)
+        self.assertIn('opus', s['claude']['models'])
+        self.assertIn('high', s['claude']['efforts'])
+        self.assertIn('opus-alto', s['claude_presets'])
+        self.assertEqual((s['claude_presets']['opus-alto']['model'], s['claude_presets']['opus-alto']['effort']), ('opus', 'high'))
+        self.assertNotIn('terra-medio', s['claude_presets'])              # solo los de Claude
+
+    def test_4_claude_model_and_effort_are_typed_as_slash_commands(self):
+        r = self.bridge('--exec', 'model', f'pane={self.pane}', 'model=opus', 'effort=high')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('modelo opus', r.stdout)
+        screen = self.screen(self.pane)
+        self.assertIn('/model opus', screen)
+        self.assertIn('/effort high', screen)
+
+    def test_5_unknown_model_or_nothing_is_refused_and_nothing_is_typed(self):
+        before = self.screen(self.pane)
+        for args, msg in ((['model=noexiste'], 'no está entre los modelos'), ([], 'falta el modelo'),
+                          (['effort=xhigh;ls'], 'effort inválido')):
+            r = self.bridge('--exec', 'model', f'pane={self.pane}', *args)
+            self.assertNotEqual(r.returncode, 0, args)
+            self.assertIn(msg, r.stderr)
+        self.assertEqual(self.screen(self.pane), before)
+
+    def test_6_codex_only_opens_its_own_selector(self):
+        r = self.bridge('--exec', 'model', f'pane={self.codex_pane}', 'model=opus')
+        self.assertIn('propio menú', r.stderr)
+        r = self.bridge('--exec', 'model', f'pane={self.codex_pane}')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('/model', self.screen(self.codex_pane))
+
+    def test_7_it_does_not_type_while_the_agent_waits_for_a_permission(self):
+        (Path(self.tmp.name) / 'state').mkdir(exist_ok=True)
+        (Path(self.tmp.name) / 'state' / f'{self.pane.lstrip("%")}.json').write_text(
+            json.dumps({'state': 'needs_input', 'agent': 'claude', 'ts': time.time()}))
+        before = self.screen(self.pane)
+        r = self.bridge('--exec', 'model', f'pane={self.pane}', 'model=sonnet')
+        self.assertIn('esperando tu respuesta', r.stderr)
+        self.assertEqual(self.screen(self.pane), before)
+
+    def test_8_never_to_a_shell_pane(self):
+        tm = ['tmux', '-L', self.SOCK]
+        shell = subprocess.run([*tm, 'split-window', '-d', '-P', '-F', '#{pane_id}', '-t', self.wid], capture_output=True,
+                               text=True).stdout.strip()
+        time.sleep(0.5)
+        r = self.bridge('--exec', 'model', f'pane={shell}', 'model=opus')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('no se escribe en una terminal', r.stderr)

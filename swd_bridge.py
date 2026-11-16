@@ -79,16 +79,18 @@ WINDOW_RE = re.compile(r'^@\d{1,6}$')
 MAX_LINES, DEFAULT_LINES = 400, 120
 DIFF_MODES = ('stat', 'full', 'staged')
 VERBS = {
-    'capture': ('pane', 'lines'),
-    'server-log': ('window', 'lines'),
-    'git-status': ('window',),
-    'git-diff': ('window', 'mode'),
+    'capture': ('pane', 'lines', 'color'),
+    'server-log': ('window', 'lines', 'color'),
+    'git-status': ('window', 'color'),
+    'git-diff': ('window', 'mode', 'color'),
     'send': ('pane', 'text'),
     'key': ('pane', 'key'),
     'server-restart': ('window',),
     'start': ('project', 'profile'),
+    'model': ('pane', 'model', 'effort'),
 }
-WRITE_VERBS = frozenset({'send', 'key', 'server-restart', 'start'})
+WRITE_VERBS = frozenset({'send', 'key', 'server-restart', 'start', 'model'})
+EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 MAX_TEXT = 4000
 KEYS = ('enter', 'esc', 'ctrl-c', 'y', 'n', '1', '2', '3', '4', 'up', 'down', 'tab', 'shift-tab')
 NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$')
@@ -141,6 +143,19 @@ def clean(verb: str, args: dict | None) -> dict:
             if not isinstance(value, str) or not NAME_RE.match(value):
                 raise VerbError(f'{name} inválido')
             out[name] = value
+        elif name == 'color':
+            if value in (1, '1', True, 'true'):
+                out[name] = 1
+        elif name == 'model':
+            if value not in (None, ''):
+                if not isinstance(value, str) or not NAME_RE.match(value):
+                    raise VerbError('model inválido')
+                out[name] = value
+        elif name == 'effort':
+            if value not in (None, ''):
+                if value not in EFFORTS:
+                    raise VerbError('effort inválido')
+                out[name] = value
     return out
 
 
@@ -171,6 +186,19 @@ REDACT = [
                 r'(\s*[:=]\s*)(["\']?)[^\s"\']{6,}\3'), r'\1\2‹redactado›'),
     (re.compile(r'(?i)(://[^/\s:@]+:)[^@\s/]{4,}(@)'), r'\1‹redactado›\2'),      # usuario:clave@host en URLs
 ]
+
+
+ANSI_RE = re.compile(r'\x1b\[[0-9;:?<=>]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][0-9A-Za-z]|\x1b[@-Z\\-_]|\x1b')
+
+
+def safe_text(out: str) -> str:
+    """Tacha secretos también en texto con colores. Una secuencia de color puede partir una llave por la mitad y escaparse
+    del patrón: si el texto SIN colores todavía trae algo que tachar, se manda sin colores (mejor feo que filtrado)."""
+    plain = ANSI_RE.sub('', out)
+    cleaned = redact(plain)
+    if cleaned != plain:
+        return cleaned
+    return redact(out)
 
 
 def redact(text: str) -> str:
@@ -247,7 +275,37 @@ def snapshot() -> dict:
                 pane['agent_state'], pane['agent_since'] = st['state'], st['since']
         win['panes'].append(pane)
     return {'tmux': True, 'windows': sorted(windows.values(), key=lambda w: (w['session'], w['index'])),
-            'projects': sorted(load_projects()), 'profiles': _profiles(), 'ts': time.time()}
+            'projects': sorted(load_projects()), 'profiles': _profiles(), 'ts': time.time(),
+            'claude': _claude_models(), 'claude_presets': _claude_presets()}
+
+
+_CATALOG = {'at': 0.0, 'data': None}
+CATALOG_TTL = 1800.0
+
+
+def _claude_models() -> dict:
+    """Modelos y esfuerzos que el CLI de Claude acepta (`claude --help`), con caché de 30 min: la foto se arma cada ~2 s."""
+    now = time.monotonic()
+    if _CATALOG['data'] is None or now - _CATALOG['at'] > CATALOG_TTL:
+        try:
+            cat = _registry().claude_catalog()
+            data = {'models': [m for m in cat['models'] if NAME_RE.match(m)],
+                    'efforts': [e for e in cat['efforts'] if e in EFFORTS]}
+        except Exception:  # noqa: BLE001 — sin catálogo, la pantalla de modelos queda sin botones, nada más
+            data = {'models': [], 'efforts': []}
+        _CATALOG['data'], _CATALOG['at'] = data, now
+    return _CATALOG['data']
+
+
+def _claude_presets() -> dict:
+    """Los perfiles de Claude del launcher (modelo + esfuerzo), para aplicarlos de un toque desde el teléfono."""
+    try:
+        reg = _registry()
+        return {name: {'model': spec['model'], 'effort': spec.get('effort') or '', 'text': reg.describe(spec)}
+                for name, spec in reg.profiles().items()
+                if spec.get('provider') == 'claude' and NAME_RE.match(spec.get('model', ''))}
+    except Exception:  # noqa: BLE001
+        return {}
 
 
 def load_projects() -> dict:
@@ -283,18 +341,19 @@ def _find(snap: dict, *, window: str | None = None, pane: str | None = None):
     raise VerbError(f'no existe {window or pane} (¿se cerró?)')
 
 
-def _capture(pane_id: str, lines: int) -> str:
-    code, out = _run([*TMUX, 'capture-pane', '-p', '-J', '-t', pane_id, '-S', f'-{lines}'], timeout=5)
+def _capture(pane_id: str, lines: int, color: bool = False) -> str:
+    flags = ['-p', '-J'] + (['-e'] if color else [])         # -e: con las secuencias de color de la terminal
+    code, out = _run([*TMUX, 'capture-pane', *flags, '-t', pane_id, '-S', f'-{lines}'], timeout=5)
     if code != 0:
         raise VerbError(f'no pude leer el panel: {out.strip()[:200]}')
-    return redact(out.rstrip('\n') + '\n')
+    return safe_text(out.rstrip('\n') + '\n')
 
 
-def _git(cwd: str, *args: str) -> str:
+def _git(cwd: str, *args: str, color: bool = False) -> str:
     # Opciones que un repo podría usar para ejecutar código al leerlo (fsmonitor, hooks, diff externo, textconv,
     # pager) quedan apagadas por línea de comandos: el comando es fijo, el repo no decide nada.
     cmd = ['git', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'core.pager=cat',
-           '--no-pager', '-C', cwd, *args]
+           '-c', f'color.ui={"always" if color else "never"}', '--no-pager', '-C', cwd, *args]
     env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0', 'GIT_OPTIONAL_LOCKS': '0', 'GIT_PAGER': 'cat', 'PAGER': 'cat'}
     code, out = _run(cmd, timeout=20, env=env)
     if code != 0:
@@ -343,6 +402,47 @@ def _key(pane_id: str, key: str, snap: dict) -> str:
     _require_agent(pane_id, snap)
     _tmux_ok('send-keys', '-t', pane_id, TMUX_KEYS[key])
     return f'tecla {key} enviada\n'
+
+
+def _type_command(pane_id: str, command: str) -> None:
+    """Escribe un comando `/…` tecla por tecla (no pegado) y Enter. Solo recibe cadenas armadas acá a partir de listas
+    cerradas (modelo/esfuerzo validados), nunca texto libre."""
+    _tmux_ok('send-keys', '-t', pane_id, '-l', command)
+    time.sleep(0.4)
+    _tmux_ok('send-keys', '-t', pane_id, 'Enter')
+
+
+def _model(pane_id: str, model: str | None, effort: str | None, snap: dict) -> str:
+    """Cambia el modelo / esfuerzo del PRÓXIMO mensaje, como `/model` y `/effort`. Claude Code los acepta con argumento;
+    Codex solo tiene un selector propio (`/model` abre un menú): ahí se abre y se maneja con las teclas de la pantalla."""
+    _require_agent(pane_id, snap)
+    state = _agent_state(pane_id) or {}
+    if state.get('state') == 'needs_input' and time.time() - float(state.get('since') or 0) < 600:
+        raise VerbError('el agente está esperando tu respuesta a un permiso: contéstale primero (escribir ahí lo confundiría)')
+    cmd = _pane_command(pane_id)
+    if cmd == 'codex':
+        if model or effort:
+            raise VerbError('Codex elige modelo y esfuerzo en su propio menú: se abre sin argumentos')
+        _type_command(pane_id, '/model')
+        time.sleep(1.0)
+        return 'abrí el selector de modelos de Codex: elige en la pantalla\n'
+    cat = _claude_models()
+    if not model and not effort:
+        raise VerbError('falta el modelo o el esfuerzo')
+    if model and model not in cat['models']:
+        raise VerbError(f'«{model}» no está entre los modelos de Claude de esta laptop ({", ".join(cat["models"]) or "ninguno"})')
+    if effort and effort not in cat['efforts']:
+        raise VerbError(f'«{effort}» no es un esfuerzo válido ({", ".join(cat["efforts"])})')
+    done = []
+    if model:
+        _type_command(pane_id, f'/model {model}')
+        done.append(f'modelo {model}')
+        time.sleep(1.2)
+    if effort:
+        _type_command(pane_id, f'/effort {effort}')
+        done.append(f'esfuerzo {effort}')
+        time.sleep(1.0)
+    return 'cambiado para el próximo mensaje: ' + ', '.join(done) + '\n'
 
 
 def _wait_for_shell(pane_id: str, seconds: float) -> bool:
@@ -437,9 +537,11 @@ def execute(verb: str, args: dict, snap: dict | None = None) -> str:
         return _key(args['pane'], args['key'], snap)
     if verb == 'start':
         return _start(args['project'], args['profile'], snap)
+    if verb == 'model':
+        return _model(args['pane'], args.get('model'), args.get('effort'), snap)
     if verb == 'capture':
         _find(snap, pane=args['pane'])
-        return _capture(args['pane'], args['lines'])
+        return _capture(args['pane'], args['lines'], bool(args.get('color')))
     window = _find(snap, window=args['window'])
     if verb == 'server-restart':
         return _server_restart(window)
@@ -447,19 +549,21 @@ def execute(verb: str, args: dict, snap: dict | None = None) -> str:
         server = next((p for p in window['panes'] if p['role'] == 'server'), None)
         if not server:
             raise VerbError('esa ventana no tiene panel de servidor')
-        return _capture(server['id'], args['lines'])
+        return _capture(server['id'], args['lines'], bool(args.get('color')))
     cwd = _repo_dir(window)
     if not cwd or not Path(cwd).is_dir():
         raise VerbError('no encuentro la carpeta del proyecto')
+    color = bool(args.get('color'))
     if verb == 'git-status':
-        out = _git(cwd, 'status', '--short', '--branch') + '\n' + _git(cwd, 'log', '--oneline', '--decorate', '-8')
+        out = (_git(cwd, 'status', '--short', '--branch', color=color) + '\n'
+               + _git(cwd, 'log', '--oneline', '--decorate', '-8', color=color))
     else:
-        base = ['diff', '--no-ext-diff', '--no-textconv', '--no-color']
+        base = ['diff', '--no-ext-diff', '--no-textconv']
         if args['mode'] == 'staged':
             base.append('--cached')
-        out = _git(cwd, *base, '--stat') if args['mode'] == 'stat' else _git(cwd, *base)
+        out = (_git(cwd, *base, '--stat', color=color) if args['mode'] == 'stat' else _git(cwd, *base, color=color))
         out = out or '(sin cambios)\n'
-    out = redact(out)
+    out = safe_text(out)
     if len(out.encode()) > MAX_OUTPUT:
         out = out.encode()[:MAX_OUTPUT].decode(errors='ignore') + '\n… (recortado en la laptop)\n'
     return out
